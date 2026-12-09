@@ -89,9 +89,47 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         secret = secrets.token_hex(32)
         db.set_setting("secret_key", secret)
     app.secret_key = secret
-    if not db.get_setting("admin_password_hash"):
-        db.set_setting("admin_password_hash", generate_password_hash(DEFAULT_PASSWORD))
-        db.set_setting("password_is_default", True)
+
+    # 密碼一律以 werkzeug 雜湊儲存；舊版的明文設定（admin_password 或
+    # 非雜湊格式的 admin_password_hash）在啟動時自動轉換，避免升級後登不進去。
+    def _looks_hashed(value) -> bool:
+        if not isinstance(value, str) or ":" not in value:
+            return False
+        return value.split(":", 1)[0] in {"pbkdf2", "scrypt", "argon2"}
+
+    def _admin_password_hash() -> str:
+        stored = db.get_setting("admin_password_hash")
+        legacy = db.get_setting("admin_password")
+        # 舊資料庫可能把空字串當成「未設定」
+        if not stored:
+            stored = None
+        if not legacy:
+            legacy = None
+        if _looks_hashed(stored):
+            hashed = stored
+        elif stored is None and legacy is None:
+            hashed = generate_password_hash(DEFAULT_PASSWORD)
+            db.set_setting("admin_password_hash", hashed)
+            db.set_setting("password_is_default", True)
+        else:
+            raw = stored if stored is not None else legacy
+            hashed = generate_password_hash(str(raw))
+            db.set_setting("admin_password_hash", hashed)
+            if legacy is not None:
+                db.set_setting("admin_password", None)
+            # 舊明文無法區分「原本就是預設」或使用者自己設的，直接用內容判斷
+            db.set_setting("password_is_default", str(raw) == DEFAULT_PASSWORD)
+        return hashed
+
+    def _password_is_default() -> bool:
+        flag = db.get_setting("password_is_default")
+        if flag is None:
+            flag = check_password_hash(_admin_password_hash(), DEFAULT_PASSWORD)
+            db.set_setting("password_is_default", bool(flag))
+        return bool(flag)
+
+    _admin_password_hash()
+    _password_is_default()
     app.config["MAX_CONTENT_LENGTH"] = 20 * 1024 * 1024
     app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     app.config["SESSION_COOKIE_HTTPONLY"] = True
@@ -145,11 +183,23 @@ def create_app(db_path: str | Path | None = None) -> Flask:
         return {"S": g.settings, "csrf": session.get("csrf", ""), "TAG_LABELS": TAG_LABELS,
                 "embed_url": embed_url}
 
+    def admin_session_required(view):
+        """只要求已登入；改密碼頁本身要用這個，否則預設密碼會無限轉址。"""
+        @wraps(view)
+        def wrapper(*a, **kw):
+            if not session.get("admin"):
+                return redirect(url_for("admin_login", next=request.path))
+            return view(*a, **kw)
+        return wrapper
+
     def admin_required(view):
         @wraps(view)
         def wrapper(*a, **kw):
             if not session.get("admin"):
                 return redirect(url_for("admin_login", next=request.path))
+            if _password_is_default():
+                # 還是預設密碼：先改密碼才能用其他後台功能
+                return redirect(url_for("admin_change_password"))
             return view(*a, **kw)
         return wrapper
 
@@ -197,6 +247,44 @@ def create_app(db_path: str | Path | None = None) -> Flask:
 
     def web_lookup_keys() -> tuple[str, str]:
         return "web:" + str(session.get("csrf")), "ip:" + str(request.remote_addr)
+
+    # 後台登入節流：同一 IP 連續失敗 5 次鎖 15 分鐘（記憶體；重啟即清除）
+    _login_fails: "OrderedDict[str, dict]" = OrderedDict()
+    _login_lock = threading.Lock()
+    LOGIN_MAX_FAILS = 5
+    LOGIN_LOCK_SECONDS = 15 * 60
+    LOGIN_MAX_KEYS = 5000
+
+    def _login_key() -> str:
+        return request.remote_addr or "unknown"
+
+    def _login_lock_left(key: str) -> int:
+        """回傳剩餘鎖定秒數；已過期就順手清掉。呼叫端需持有 _login_lock。"""
+        now = time.monotonic()
+        entry = _login_fails.get(key)
+        if not entry:
+            return 0
+        left = entry.get("locked_until", 0) - now
+        if left <= 0:
+            if entry.get("locked_until"):
+                _login_fails.pop(key, None)
+            return 0
+        return int(math.ceil(left))
+
+    def _record_login_failure(key: str) -> int:
+        """記一次失敗；滿額度就鎖定並回傳鎖定秒數。呼叫端需持有 _login_lock。"""
+        now = time.monotonic()
+        entry = _login_fails.get(key) or {"fails": 0, "locked_until": 0}
+        entry["fails"] = int(entry.get("fails", 0)) + 1
+        if entry["fails"] >= app.config.get("LOGIN_MAX_FAILS", LOGIN_MAX_FAILS):
+            entry["fails"] = 0
+            entry["locked_until"] = now + app.config.get("LOGIN_LOCK_SECONDS", LOGIN_LOCK_SECONDS)
+        _login_fails[key] = entry
+        _login_fails.move_to_end(key)
+        max_keys = app.config.get("LOGIN_MAX_KEYS", LOGIN_MAX_KEYS)
+        while len(_login_fails) > max_keys:
+            _login_fails.popitem(last=False)
+        return max(0, int(math.ceil(entry.get("locked_until", 0) - now))) if entry.get("locked_until") else 0
 
     def find_member_by_key(key) -> Member | None:
         key = str(key or "").strip()[:40]
@@ -409,13 +497,57 @@ def create_app(db_path: str | Path | None = None) -> Flask:
     # ------------------------------------------------------------ 後台：登入
     @app.route("/admin/login", methods=["GET", "POST"])
     def admin_login():
+        key = _login_key()
         if request.method == "POST":
+            with _login_lock:
+                left = _login_lock_left(key)
+            if left > 0:
+                flash(f"嘗試次數過多，請約 {max(1, math.ceil(left / 60))} 分鐘後再試", "error")
+                return render_template("admin/login.html", lock_seconds=left)
+
             pw = request.form.get("password", "")
-            if check_password_hash(db.get_setting("admin_password_hash") or "", pw):
+            if check_password_hash(_admin_password_hash(), pw):
+                with _login_lock:
+                    _login_fails.pop(key, None)
                 session["admin"] = True
+                if _password_is_default():
+                    # 預設密碼登入成功也要先改密碼
+                    return redirect(url_for("admin_change_password"))
                 return redirect(safe_next(request.args.get("next"), url_for("admin_dashboard")))
-            flash("密碼錯誤", "error")
+
+            with _login_lock:
+                locked_for = _record_login_failure(key)
+            if locked_for > 0:
+                flash("密碼錯誤，已連續失敗 5 次，請 15 分鐘後再試", "error")
+            else:
+                flash("密碼錯誤", "error")
         return render_template("admin/login.html")
+
+    @app.route("/admin/change-password", methods=["GET", "POST"])
+    @admin_session_required
+    def admin_change_password():
+        forced = _password_is_default()
+        if request.method == "POST":
+            cur = request.form.get("current", "")
+            new = request.form.get("new", "")
+            new2 = request.form.get("new2", "")
+            error = None
+            if not check_password_hash(_admin_password_hash(), cur):
+                error = "目前密碼錯誤"
+            elif len(new) < 8:
+                error = "新密碼至少 8 碼"
+            elif new == DEFAULT_PASSWORD:
+                error = "新密碼不可使用預設值"
+            elif new != new2:
+                error = "兩次輸入的新密碼不同"
+            if error:
+                flash(error, "error")
+            else:
+                db.set_setting("admin_password_hash", generate_password_hash(new))
+                db.set_setting("password_is_default", False)
+                flash("密碼已更新", "ok")
+                return redirect(url_for("admin_dashboard"))
+        return render_template("admin/change_password.html", forced=forced)
 
     @app.route("/admin/logout")
     def admin_logout():
@@ -734,10 +866,12 @@ def create_app(db_path: str | Path | None = None) -> Flask:
             f = request.form
             if f.get("action") == "password":
                 cur, new, new2 = f.get("current", ""), f.get("new", ""), f.get("new2", "")
-                if not check_password_hash(db.get_setting("admin_password_hash"), cur):
+                if not check_password_hash(_admin_password_hash(), cur):
                     flash("目前密碼錯誤", "error")
-                elif len(new) < 6:
-                    flash("新密碼至少 6 碼", "error")
+                elif len(new) < 8:
+                    flash("新密碼至少 8 碼", "error")
+                elif new == DEFAULT_PASSWORD:
+                    flash("新密碼不可使用預設值", "error")
                 elif new != new2:
                     flash("兩次輸入的新密碼不同", "error")
                 else:

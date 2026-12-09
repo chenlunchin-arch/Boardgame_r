@@ -202,6 +202,8 @@ def test_old_database_migration(tmp_path):
     c = app.test_client()
     tok = re.search(r'name="_csrf" value="([^"]+)"', c.get("/").get_data(as_text=True)).group(1)
     c.post("/admin/login", data={"_csrf": tok, "password": "admin1234"})
+    c.post("/admin/change-password", data={"_csrf": tok, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
     for path in ["/admin", "/admin/logs", "/admin/members/OLD1"]:
         assert c.get(path).status_code == 200, path
 
@@ -429,6 +431,8 @@ def test_admin_new_pages(tmp_path):
     c = app.test_client()
     tok = csrf_of(c, "/")
     c.post("/admin/login", data={"_csrf": tok, "password": "admin1234"})
+    c.post("/admin/change-password", data={"_csrf": tok, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
 
     # 平板配對
     r = c.post("/admin/devices", data={"_csrf": tok, "action": "add", "name": "櫃檯平板"}, follow_redirects=True)
@@ -636,6 +640,8 @@ def test_quiz_reserved_key_and_reset_clears_custom(tmp_path):
     c = app.test_client()
     tok = csrf_of(c, "/")
     c.post("/admin/login", data={"_csrf": tok, "password": "admin1234"})
+    c.post("/admin/change-password", data={"_csrf": tok, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
     c.post("/admin/quiz", data={"_csrf": tok, "action": "save",
                                 "quiz_json": json.dumps(QuizConfig.default_dict())})
     assert "自訂題目" in c.get("/admin/quiz").get_data(as_text=True)
@@ -652,6 +658,8 @@ def test_admin_quiz_bad_inputs_never_500_and_minimal_quiz_works(tmp_path):
     c = app.test_client()
     tok = csrf_of(c, "/")
     c.post("/admin/login", data={"_csrf": tok, "password": "admin1234"})
+    c.post("/admin/change-password", data={"_csrf": tok, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
     base = QuizConfig.default_dict()
     bads = ["", "null", "[]", "1e999", '{"questions": null}']
     for mut in (lambda x: x["questions"][2].pop("options"),
@@ -726,5 +734,7 @@ def test_v1_full_database_upgrade(tmp_path):
     assert r.status_code == 200 and "舊遊戲" in r.get_data(as_text=True)
     assert d.get_member_by_no("OLD1").app_points == 10
     assert cl.post("/admin/login", data={"_csrf": tok, "password": "admin1234"}).status_code == 302
+    cl.post("/admin/change-password", data={"_csrf": tok, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
     for path in ["/admin", "/admin/logs", "/admin/members/OLD1", "/admin/devices", "/admin/quiz", "/admin/games"]:
         assert cl.get(path).status_code == 200, path

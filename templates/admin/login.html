@@ -7,6 +7,7 @@
     <input type="hidden" name="_csrf" value="{{ csrf }}">
     <label class="f" for="pw">管理密碼</label>
     <input type="password" id="pw" name="password" autofocus required>
+    {% if lock_seconds %}<p class="hint">嘗試次數過多，請約 {{ (lock_seconds // 60) + 1 }} 分鐘後再試。</p>{% endif %}
     <p><button class="btn btn-felt" style="width:100%">登入</button></p>
   </form>
 </div>

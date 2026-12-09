@@ -263,6 +263,10 @@ def test_web_flow(client, pos_db):
     assert c.get("/admin").status_code == 302
     r = c.post("/admin/login", data={"_csrf": token, "password": "admin1234"})
     assert r.status_code == 302
+    # 預設密碼會先被導到改密碼頁，改完才能用其他後台功能
+    assert "/admin/change-password" in r.headers["Location"]
+    c.post("/admin/change-password", data={"_csrf": token, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
     for path in ["/admin", "/admin/games", "/admin/games?missing=1", "/admin/youtube", "/admin/import",
                  "/admin/pos", "/admin/members", "/admin/logs", "/admin/settings", "/admin/games/new",
                  "/admin/quiz", "/admin/devices", "/admin/template/history.csv",
@@ -314,7 +318,7 @@ def test_web_flow(client, pos_db):
     assert db.find_member("V001") is not None
 
     # 改密碼
-    c.post("/admin/settings", data={"_csrf": token, "action": "password", "current": "admin1234",
+    c.post("/admin/settings", data={"_csrf": token, "action": "password", "current": "testpass99",
                                     "new": "newpass99", "new2": "newpass99"})
     c.get("/admin/logout")
     assert c.post("/admin/login", data={"_csrf": token, "password": "admin1234"}).status_code == 200
@@ -425,15 +429,18 @@ def test_web_edge_cases(client):
     c, app = client
     db = app.config["DB"]
     token = csrf_of(c, "/")
+    assert c.post("/admin/login", data={"_csrf": token, "password": "admin1234"}).status_code == 302
+    c.post("/admin/change-password", data={"_csrf": token, "current": "admin1234",
+                                            "new": "testpass99", "new2": "testpass99"})
     # 缺欄位 / 亂填答案 → 回首頁，不是 500
     assert c.post("/result", data={"_csrf": token}).status_code == 302
     assert c.post("/result", data={"_csrf": token, "players": "x"}).status_code == 302
     # open redirect
     for evil in ["//evil.com", "/\\evil.com", "https://evil.com", "javascript:alert(1)"]:
-        r = c.post(f"/admin/login?next={evil}", data={"_csrf": token, "password": "admin1234"})
+        r = c.post(f"/admin/login?next={evil}", data={"_csrf": token, "password": "testpass99"})
         assert r.status_code == 302 and "evil" not in r.headers["Location"] and "javascript" not in r.headers["Location"]
         c.get("/admin/logout")
-    c.post("/admin/login?next=/admin/games", data={"_csrf": token, "password": "admin1234"})
+    c.post("/admin/login?next=/admin/games", data={"_csrf": token, "password": "testpass99"})
     r = c.post("/admin/games/1/youtube", data={"_csrf": token, "back": "//evil.com"})
     assert "evil" not in r.headers["Location"]
     # 非數字輸入
